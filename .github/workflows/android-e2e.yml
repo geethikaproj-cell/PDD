@@ -94,8 +94,6 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     timeout-minutes: 90
-    env:
-      ANDROID_EMULATOR_NAME: "test_avd"
     steps:
       - name: "Stage 1 — Checkout Repository"
         uses: actions/checkout@v4
@@ -114,7 +112,6 @@ jobs:
       - name: "Stage 3-4 — Setup Android SDK + Emulator Dependencies"
         run: |
           SDKMANAGER=$(find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager | head -1)
-          echo "Using sdkmanager: $SDKMANAGER"
           export ANDROID_HOME=/usr/local/lib/android/sdk
           echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
           echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
@@ -126,7 +123,6 @@ jobs:
             "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
             "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
             "emulator"
-          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
 
       - name: "Download APK Artifact"
         uses: actions/download-artifact@v4
@@ -140,114 +136,97 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: "Install Python Dependencies"
+      - name: "Install Python + Appium Dependencies"
         run: |
           pip install -r automation/requirements.txt
+          npm install -g appium@${{ env.APPIUM_VERSION }}
+          appium driver install uiautomator2
 
-      - name: "Stage 5 (verify) — Confirm APK"
+      - name: "Stage 5 — Confirm APK"
         run: |
           ls -lh apk/app-debug.apk
           echo "APK_FILE=$(pwd)/apk/app-debug.apk" >> $GITHUB_ENV
 
-      - name: "Stage 6 — Create & Start Android Emulator"
+      - name: "Enable KVM for Hardware Acceleration"
         run: |
-          echo "no" | avdmanager create avd \
-            --name "$ANDROID_EMULATOR_NAME" \
-            --abi google_apis/x86_64 \
-            --package "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
-            --force
-          $ANDROID_HOME/emulator/emulator \
-            -avd "$ANDROID_EMULATOR_NAME" \
-            -no-window -no-audio -no-boot-anim \
-            -memory 2048 -partition-size 2048 \
-            -gpu swiftshader_indirect &
-          echo "Emulator started in background (PID: $!)"
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
 
-      - name: "Stage 7 — Verify Emulator Readiness"
-        run: |
-          echo "Waiting for emulator boot..."
-          adb wait-for-device
-          timeout 300 bash -c '
-            until adb shell getprop sys.boot_completed 2>/dev/null | grep -q "^1$"; do
-              echo "  Still booting..."
-              sleep 5
-            done'
-          adb shell input keyevent 82
-          adb devices
-          echo "DEVICE_SERIAL=$(adb devices | grep emulator | awk '{print $1}')" >> $GITHUB_ENV
-          echo "Emulator ready!"
+      - name: "Stage 6-11 — Start Emulator + Run Appium E2E Tests"
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ env.ANDROID_API_LEVEL }}
+          target: google_apis
+          arch: x86_64
+          profile: Nexus 6
+          avd-name: test_avd
+          force-avd-creation: true
+          emulator-options: >-
+            -no-snapshot-save
+            -no-window
+            -no-audio
+            -no-boot-anim
+            -gpu swiftshader_indirect
+            -memory 2048
+          disable-animations: true
+          script: |
+            echo "=== Stage 7: Emulator Ready ==="
+            adb devices
+            adb shell input keyevent 82
 
-      - name: "Stage 8 — Install APK on Emulator"
-        run: |
-          adb install -r "$APK_FILE"
-          echo "APK installed successfully"
-          adb shell pm list packages | grep anemoscan || \
-          adb shell pm list packages | grep -i anemo || \
-          echo "Package installed (check logs for exact name)"
+            echo "=== Stage 8: Install APK ==="
+            adb install -r "$APK_FILE"
+            adb shell pm list packages | grep -i frontend || echo "APK installed"
 
-      - name: "Stage 9 — Start Appium Server"
-        run: |
-          npm install -g appium@${{ env.APPIUM_VERSION }}
-          appium driver install uiautomator2
-          appium --port 4723 --log appium-server.log \
-            --log-level info \
-            --session-override \
-            --relaxed-security &
-          echo "APPIUM_PID=$!" >> $GITHUB_ENV
+            echo "=== Stage 9: Start Appium Server ==="
+            appium --port 4723 --log appium-server.log \
+              --log-level info --session-override --relaxed-security &
+            sleep 8
 
-      - name: "Stage 10 — Verify Appium Health"
-        run: |
-          echo "Waiting for Appium server..."
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:4723/status > /dev/null 2>&1; then
-              echo "Appium is ready!"
-              curl -s http://localhost:4723/status | python3 -m json.tool
-              break
-            fi
-            echo "  Attempt $i/30 — waiting 2s..."
-            sleep 2
-          done
+            echo "=== Stage 10: Verify Appium Health ==="
+            for i in $(seq 1 20); do
+              if curl -sf http://localhost:4723/status > /dev/null 2>&1; then
+                echo "Appium ready!"
+                break
+              fi
+              echo "  Waiting... attempt $i/20"
+              sleep 3
+            done
 
-      - name: "Stage 11 — Execute Appium E2E Tests (400+ Test Cases)"
-        id: run_tests
-        run: |
-          cd automation
-          python -m pytest tests/ \
-            -v \
-            --tb=short \
-            --junit-xml=../test-results/junit-report.xml \
-            --html=../test-results/pytest-report.html \
-            --self-contained-html \
-            --json-report \
-            --json-report-file=../test-results/execution-results.json \
-            -n auto \
-            --reruns=2 \
-            --reruns-delay=3 \
-            --timeout=120 \
-            -o "log_cli=true" \
-            --log-cli-level=INFO 2>&1 | tee ../test-results/test-execution.log || true
-          echo "PYTEST_EXIT=$?" >> $GITHUB_ENV
-        continue-on-error: true
+            echo "=== Stage 11: Execute 450 Test Cases ==="
+            mkdir -p test-results
+            cd automation
+            python -m pytest tests/ \
+              -v --tb=short \
+              --junit-xml=../test-results/junit-report.xml \
+              --html=../test-results/pytest-report.html \
+              --self-contained-html \
+              --json-report \
+              --json-report-file=../test-results/execution-results.json \
+              -n 2 \
+              --reruns=2 --reruns-delay=3 \
+              --timeout=120 \
+              -o "log_cli=true" \
+              --log-cli-level=INFO 2>&1 | tee ../test-results/test-execution.log || true
 
       - name: "Stage 12 — Capture Device Screenshots"
         if: always()
         run: |
           mkdir -p test-results/screenshots
           adb exec-out screencap -p > test-results/screenshots/final-state.png 2>/dev/null || true
-          adb pull /sdcard/ test-results/screenshots/sdcard/ 2>/dev/null || true
           cp automation/screenshots/*.png test-results/screenshots/ 2>/dev/null || true
-          echo "Screenshots captured"
 
-      - name: "Stage 13 — Capture Device & Appium Logs"
+      - name: "Stage 13 — Capture Logs"
         if: always()
         run: |
           mkdir -p test-results/logs
           adb logcat -d > test-results/logs/device-logcat.txt 2>/dev/null || true
           cp appium-server.log test-results/logs/ 2>/dev/null || true
           cp automation/logs/*.log test-results/logs/ 2>/dev/null || true
-          echo "Logs captured"
 
-      - name: "Setup Python Report Dependencies"
+      - name: "Setup Report Dependencies"
         if: always()
         run: pip install openpyxl jinja2
 
@@ -318,6 +297,19 @@ jobs:
       - name: "Stage 21 — Publish GitHub Actions Summary"
         if: always()
         run: |
+          python automation/utils/github_summary.py \
+            --results-dir test-results \
+            --build-number "${{ github.run_number }}" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: "Evaluate Pass/Fail Threshold"
+        if: always()
+        run: |
+          python automation/utils/threshold_check.py \
+            --results-dir test-results \
+            --fail-threshold 5 2>&1
           python automation/utils/github_summary.py \
             --results-dir test-results \
             --build-number "${{ github.run_number }}" \
