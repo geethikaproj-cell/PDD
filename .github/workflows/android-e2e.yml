@@ -181,8 +181,7 @@ jobs:
             adb shell pm list packages | grep -i frontend || echo "APK installed"
 
             echo "=== Stage 9: Start Appium Server ==="
-            appium --port 4723 --log appium-server.log \
-              --log-level info --session-override --relaxed-security &
+            appium --port 4723 --log appium-server.log --log-level info --session-override --relaxed-security &
             sleep 8
 
             echo "=== Stage 10: Verify Appium Health ==="
