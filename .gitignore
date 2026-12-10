@@ -1,0 +1,43 @@
+# Flutter/Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+frontend/.dart_tool/
+frontend/build/
+*.iml
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.env
+venv/
+.venv/
+*.egg-info/
+
+# Test artifacts (generated at runtime)
+automation/screenshots/*.png
+automation/logs/*.log
+automation/reports/
+test-results/
+gh-pages/
+load-test-results/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Android
+*.apk
+*.keystore
+local.properties

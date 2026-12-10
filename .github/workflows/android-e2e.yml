@@ -1,0 +1,404 @@
+name: AnemoScan Android E2E + Load Testing
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: "17"
+  ANDROID_API_LEVEL: 30
+  ANDROID_BUILD_TOOLS: "30.0.3"
+  APPIUM_VERSION: "2.5.4"
+  NODE_VERSION: "20"
+  FLUTTER_VERSION: "3.24.0"
+  APK_PATH: "frontend/build/app/outputs/flutter-apk/app-debug.apk"
+
+jobs:
+  # ─────────────────────────────────────────────
+  # STAGE 1-5: BUILD
+  # ─────────────────────────────────────────────
+  build:
+    name: "Build Android APK"
+    runs-on: ubuntu-latest
+    outputs:
+      apk-path: ${{ env.APK_PATH }}
+      build-number: ${{ github.run_number }}
+    steps:
+      - name: "Stage 1 — Checkout Repository"
+        uses: actions/checkout@v4
+
+      - name: "Stage 2 — Setup Java ${{ env.JAVA_VERSION }}"
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: gradle
+
+      - name: "Setup Flutter"
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: "Stage 3 — Setup Android SDK"
+        uses: android-actions/setup-android@v3
+
+      - name: "Stage 4 — Install Android Build Dependencies"
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-${{ env.ANDROID_API_LEVEL }}" \
+            "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
+            "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
+            "emulator" 2>/dev/null | tail -5
+
+      - name: "Flutter pub get"
+        working-directory: frontend
+        run: flutter pub get
+
+      - name: "Stage 5 — Build Debug APK"
+        working-directory: frontend
+        run: |
+          flutter build apk --debug \
+            --dart-define=ANEMOSCAN_API_URL=http://10.0.2.2:5000
+          echo "APK built at: build/app/outputs/flutter-apk/app-debug.apk"
+          ls -lh build/app/outputs/flutter-apk/
+
+      - name: "Upload APK Artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: anemoscan-debug-apk
+          path: frontend/build/app/outputs/flutter-apk/app-debug.apk
+          retention-days: 30
+
+  # ─────────────────────────────────────────────
+  # STAGE 6-21: E2E TESTS
+  # ─────────────────────────────────────────────
+  e2e-tests:
+    name: "Appium E2E Tests"
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 90
+    env:
+      ANDROID_EMULATOR_NAME: "test_avd"
+    steps:
+      - name: "Stage 1 — Checkout Repository"
+        uses: actions/checkout@v4
+
+      - name: "Stage 2 — Setup Java ${{ env.JAVA_VERSION }}"
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: gradle
+
+      - name: "Setup Node.js for Appium"
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: "Stage 3 — Setup Android SDK"
+        uses: android-actions/setup-android@v3
+
+      - name: "Stage 4 — Install Android Emulator Dependencies"
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-${{ env.ANDROID_API_LEVEL }}" \
+            "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
+            "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
+            "emulator" 2>/dev/null | tail -5
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/emulator" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+
+      - name: "Download APK Artifact"
+        uses: actions/download-artifact@v4
+        with:
+          name: anemoscan-debug-apk
+          path: apk
+
+      - name: "Setup Python for Test Framework"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: "Install Python Dependencies"
+        run: |
+          pip install -r automation/requirements.txt
+
+      - name: "Stage 5 (verify) — Confirm APK"
+        run: |
+          ls -lh apk/app-debug.apk
+          echo "APK_FILE=$(pwd)/apk/app-debug.apk" >> $GITHUB_ENV
+
+      - name: "Stage 6 — Create & Start Android Emulator"
+        run: |
+          echo "no" | avdmanager create avd \
+            --name "$ANDROID_EMULATOR_NAME" \
+            --abi google_apis/x86_64 \
+            --package "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
+            --force
+          $ANDROID_HOME/emulator/emulator \
+            -avd "$ANDROID_EMULATOR_NAME" \
+            -no-window -no-audio -no-boot-anim \
+            -memory 2048 -partition-size 2048 \
+            -gpu swiftshader_indirect &
+          echo "Emulator started in background (PID: $!)"
+
+      - name: "Stage 7 — Verify Emulator Readiness"
+        run: |
+          echo "Waiting for emulator boot..."
+          adb wait-for-device
+          timeout 300 bash -c '
+            until adb shell getprop sys.boot_completed 2>/dev/null | grep -q "^1$"; do
+              echo "  Still booting..."
+              sleep 5
+            done'
+          adb shell input keyevent 82
+          adb devices
+          echo "DEVICE_SERIAL=$(adb devices | grep emulator | awk '{print $1}')" >> $GITHUB_ENV
+          echo "Emulator ready!"
+
+      - name: "Stage 8 — Install APK on Emulator"
+        run: |
+          adb install -r "$APK_FILE"
+          echo "APK installed successfully"
+          adb shell pm list packages | grep anemoscan || \
+          adb shell pm list packages | grep -i anemo || \
+          echo "Package installed (check logs for exact name)"
+
+      - name: "Stage 9 — Start Appium Server"
+        run: |
+          npm install -g appium@${{ env.APPIUM_VERSION }}
+          appium driver install uiautomator2
+          appium --port 4723 --log appium-server.log \
+            --log-level info \
+            --session-override \
+            --relaxed-security &
+          echo "APPIUM_PID=$!" >> $GITHUB_ENV
+
+      - name: "Stage 10 — Verify Appium Health"
+        run: |
+          echo "Waiting for Appium server..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4723/status > /dev/null 2>&1; then
+              echo "Appium is ready!"
+              curl -s http://localhost:4723/status | python3 -m json.tool
+              break
+            fi
+            echo "  Attempt $i/30 — waiting 2s..."
+            sleep 2
+          done
+
+      - name: "Stage 11 — Execute Appium E2E Tests (400+ Test Cases)"
+        id: run_tests
+        run: |
+          cd automation
+          python -m pytest tests/ \
+            -v \
+            --tb=short \
+            --junit-xml=../test-results/junit-report.xml \
+            --html=../test-results/pytest-report.html \
+            --self-contained-html \
+            --json-report \
+            --json-report-file=../test-results/execution-results.json \
+            -n auto \
+            --reruns=2 \
+            --reruns-delay=3 \
+            --timeout=120 \
+            -o "log_cli=true" \
+            --log-cli-level=INFO 2>&1 | tee ../test-results/test-execution.log || true
+          echo "PYTEST_EXIT=$?" >> $GITHUB_ENV
+        continue-on-error: true
+
+      - name: "Stage 12 — Capture Device Screenshots"
+        if: always()
+        run: |
+          mkdir -p test-results/screenshots
+          adb exec-out screencap -p > test-results/screenshots/final-state.png 2>/dev/null || true
+          adb pull /sdcard/ test-results/screenshots/sdcard/ 2>/dev/null || true
+          cp automation/screenshots/*.png test-results/screenshots/ 2>/dev/null || true
+          echo "Screenshots captured"
+
+      - name: "Stage 13 — Capture Device & Appium Logs"
+        if: always()
+        run: |
+          mkdir -p test-results/logs
+          adb logcat -d > test-results/logs/device-logcat.txt 2>/dev/null || true
+          cp appium-server.log test-results/logs/ 2>/dev/null || true
+          cp automation/logs/*.log test-results/logs/ 2>/dev/null || true
+          echo "Logs captured"
+
+      - name: "Setup Python Report Dependencies"
+        if: always()
+        run: pip install openpyxl jinja2
+
+      - name: "Stage 14-16 — Generate Excel + HTML + JSON Reports"
+        if: always()
+        run: |
+          mkdir -p test-results/Excel test-results/HTML test-results/JSON \
+                   test-results/Screenshots test-results/Logs test-results/Summary
+          python automation/utils/report_generator.py \
+            --results-dir test-results \
+            --build-number "${{ github.run_number }}" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}" 2>&1 || true
+          cp -r test-results/screenshots/* test-results/Screenshots/ 2>/dev/null || true
+          cp -r test-results/logs/* test-results/Logs/ 2>/dev/null || true
+
+      - name: "Stage 17 — Generate Markdown Summary"
+        if: always()
+        run: |
+          python automation/utils/summary_generator.py \
+            --results-dir test-results \
+            --build-number "${{ github.run_number }}" \
+            --output test-results/Summary/summary.md 2>&1 || true
+
+      - name: "Stage 18 — Upload All Artifacts"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anemo-e2e-report-build-${{ github.run_number }}
+          retention-days: 30
+          path: |
+            test-results/Excel/
+            test-results/HTML/
+            test-results/JSON/
+            test-results/Screenshots/
+            test-results/Logs/
+            test-results/Summary/
+            test-results/junit-report.xml
+            test-results/pytest-report.html
+            test-results/execution-results.json
+            test-results/test-execution.log
+
+      - name: "Stage 19-20 — Prepare GitHub Pages Report"
+        if: always()
+        run: |
+          mkdir -p gh-pages/reports/latest
+          mkdir -p gh-pages/reports/history/build-${{ github.run_number }}
+          cp -r test-results/HTML/* gh-pages/reports/latest/ 2>/dev/null || true
+          cp test-results/Summary/summary.md gh-pages/reports/latest/ 2>/dev/null || true
+          cp -r test-results/Screenshots gh-pages/reports/latest/ 2>/dev/null || true
+          cp -r test-results/Logs gh-pages/reports/latest/ 2>/dev/null || true
+          cp -r test-results/HTML/* gh-pages/reports/history/build-${{ github.run_number }}/ 2>/dev/null || true
+          cp test-results/Summary/summary.md gh-pages/reports/history/build-${{ github.run_number }}/ 2>/dev/null || true
+          python automation/utils/index_generator.py \
+            --pages-dir gh-pages \
+            --build-number "${{ github.run_number }}" 2>&1 || true
+
+      - name: "Deploy GitHub Pages"
+        if: always()
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./gh-pages
+          destination_dir: .
+          keep_files: true
+          commit_message: "ci: deploy E2E report build #${{ github.run_number }}"
+
+      - name: "Stage 21 — Publish GitHub Actions Summary"
+        if: always()
+        run: |
+          python automation/utils/github_summary.py \
+            --results-dir test-results \
+            --build-number "${{ github.run_number }}" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: "Evaluate Pass/Fail Threshold"
+        if: always()
+        run: |
+          python automation/utils/threshold_check.py \
+            --results-dir test-results \
+            --fail-threshold 5 2>&1
+
+  # ─────────────────────────────────────────────
+  # LOAD / BASELINE TESTING
+  # ─────────────────────────────────────────────
+  load-test:
+    name: "Baseline Load Test (100 VU / 1 min)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Setup k6"
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring \
+            --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 \
+            --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update -qq
+          sudo apt-get install -y k6
+
+      - name: "Run Baseline Load Test — 100 VUs / 60s"
+        run: |
+          mkdir -p load-test-results
+          k6 run \
+            --out json=load-test-results/k6-results.json \
+            --summary-export load-test-results/k6-summary.json \
+            load-tests/baseline.js 2>&1 | tee load-test-results/k6-output.txt || true
+
+      - name: "Generate Load Test HTML Report"
+        run: |
+          pip install -q jinja2
+          python load-tests/generate_report.py \
+            --input load-test-results/k6-summary.json \
+            --output load-test-results/load-test-report.html \
+            --build "${{ github.run_number }}" 2>&1 || true
+
+      - name: "Upload Load Test Artifacts"
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-report-build-${{ github.run_number }}
+          retention-days: 30
+          path: load-test-results/
+
+      - name: "Load Test Summary"
+        if: always()
+        run: |
+          echo "## 🔥 Baseline Load Test Results — Build #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Virtual Users | 100 |" >> $GITHUB_STEP_SUMMARY
+          echo "| Duration | 60 seconds |" >> $GITHUB_STEP_SUMMARY
+          if [ -f load-test-results/k6-summary.json ]; then
+            python3 -c "
+          import json, sys
+          try:
+              d = json.load(open('load-test-results/k6-summary.json'))
+              m = d.get('metrics', {})
+              rps = m.get('http_reqs', {}).get('rate', 'N/A')
+              avg = m.get('http_req_duration', {}).get('avg', 'N/A')
+              p95 = m.get('http_req_duration', {}).get('p(95)', 'N/A')
+              mn  = m.get('http_req_duration', {}).get('min', 'N/A')
+              mx  = m.get('http_req_duration', {}).get('max', 'N/A')
+              fails = m.get('http_req_failed', {}).get('value', 'N/A')
+              print(f'| Requests/sec (RPS) | {rps:.1f} |' if isinstance(rps, float) else f'| Requests/sec (RPS) | {rps} |')
+              print(f'| Avg Response Time | {avg:.0f}ms |' if isinstance(avg, float) else f'| Avg Response Time | {avg} |')
+              print(f'| P95 Response Time | {p95:.0f}ms |' if isinstance(p95, float) else f'| P95 Response Time | {p95} |')
+              print(f'| Min Response Time | {mn:.0f}ms |' if isinstance(mn, float) else f'| Min Response Time | {mn} |')
+              print(f'| Max Response Time | {mx:.0f}ms |' if isinstance(mx, float) else f'| Max Response Time | {mx} |')
+              print(f'| Failed Requests | {fails} |')
+          except Exception as e:
+              print(f'| Parse error | {e} |')
+          " >> $GITHUB_STEP_SUMMARY
+          fi
