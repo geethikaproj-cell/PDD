@@ -185,30 +185,12 @@ jobs:
             sleep 8
 
             echo "=== Stage 10: Verify Appium Health ==="
-            for i in $(seq 1 20); do
-              if curl -sf http://localhost:4723/status > /dev/null 2>&1; then
-                echo "Appium ready!"
-                break
-              fi
-              echo "  Waiting... attempt $i/20"
-              sleep 3
-            done
+            timeout 60 bash -c 'until curl -sf http://localhost:4723/status > /dev/null 2>&1; do echo "Waiting for Appium..."; sleep 3; done' && echo "Appium ready!" || echo "Appium health check timed out"
 
             echo "=== Stage 11: Execute 450 Test Cases ==="
             mkdir -p test-results
             cd automation
-            python -m pytest tests/ \
-              -v --tb=short \
-              --junit-xml=../test-results/junit-report.xml \
-              --html=../test-results/pytest-report.html \
-              --self-contained-html \
-              --json-report \
-              --json-report-file=../test-results/execution-results.json \
-              -n 2 \
-              --reruns=2 --reruns-delay=3 \
-              --timeout=120 \
-              -o "log_cli=true" \
-              --log-cli-level=INFO 2>&1 | tee ../test-results/test-execution.log || true
+            python -m pytest tests/ -v --tb=short --junit-xml=../test-results/junit-report.xml --html=../test-results/pytest-report.html --self-contained-html --json-report --json-report-file=../test-results/execution-results.json -n 2 --reruns=2 --reruns-delay=3 --timeout=120 -o "log_cli=true" --log-cli-level=INFO 2>&1 | tee ../test-results/test-execution.log || true
 
       - name: "Stage 12 — Capture Device Screenshots"
         if: always()
