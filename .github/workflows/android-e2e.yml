@@ -140,7 +140,7 @@ jobs:
         run: |
           pip install -r automation/requirements.txt
           npm install -g appium@${{ env.APPIUM_VERSION }}
-          appium driver install uiautomator2
+          appium driver install uiautomator2@2.29.1
 
       - name: "Stage 5 — Confirm APK"
         run: |
