@@ -49,17 +49,20 @@ jobs:
           channel: stable
           cache: true
 
-      - name: "Stage 3 — Setup Android SDK"
-        uses: android-actions/setup-android@v3
-
-      - name: "Stage 4 — Install Android Build Dependencies"
+      - name: "Stage 3-4 — Setup Android SDK + Install Build Dependencies"
         run: |
-          sdkmanager --install \
+          export ANDROID_HOME=$ANDROID_SDK_ROOT
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/emulator" >> $GITHUB_PATH
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager \
             "platform-tools" \
             "platforms;android-${{ env.ANDROID_API_LEVEL }}" \
             "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
             "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
-            "emulator" 2>/dev/null | tail -5
+            "emulator"
 
       - name: "Flutter pub get"
         working-directory: frontend
@@ -105,20 +108,20 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: "Stage 3 — Setup Android SDK"
-        uses: android-actions/setup-android@v3
-
-      - name: "Stage 4 — Install Android Emulator Dependencies"
+      - name: "Stage 3-4 — Setup Android SDK + Emulator Dependencies"
         run: |
-          sdkmanager --install \
+          export ANDROID_HOME=$ANDROID_SDK_ROOT
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/emulator" >> $GITHUB_PATH
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager \
             "platform-tools" \
             "platforms;android-${{ env.ANDROID_API_LEVEL }}" \
             "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
             "system-images;android-${{ env.ANDROID_API_LEVEL }};google_apis;x86_64" \
-            "emulator" 2>/dev/null | tail -5
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "$ANDROID_HOME/emulator" >> $GITHUB_PATH
-          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+            "emulator"
 
       - name: "Download APK Artifact"
         uses: actions/download-artifact@v4
