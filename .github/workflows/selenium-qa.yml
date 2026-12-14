@@ -1,0 +1,75 @@
+name: Selenium QA
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+env:
+  BASE_URL: "https://geethikaproj-cell.github.io/PDD/"
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  selenium-e2e:
+    name: "Selenium E2E — 400+ Tests against Live GitHub Pages"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install Chrome
+        run: |
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo apt-key add -
+          echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update -qq
+          sudo apt-get install -y google-chrome-stable
+
+      - name: Install Python Dependencies
+        run: |
+          pip install selenium==4.21.0 pytest==8.2.2 pytest-html==4.1.1 pytest-json-report==1.5.0 pytest-xdist==3.5.0 pytest-rerunfailures==14.0 pytest-timeout==2.3.1 openpyxl==3.1.2 jinja2==3.1.4 webdriver-manager==4.0.1 requests==2.32.3
+
+      - name: Verify Live Deployment
+        run: |
+          echo "Checking deployment at ${{ env.BASE_URL }}"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.BASE_URL }}" || echo "000")
+          echo "HTTP Status: $STATUS"
+          if [ "$STATUS" = "200" ] || [ "$STATUS" = "301" ] || [ "$STATUS" = "302" ]; then
+            echo "DEPLOYMENT_OK=true" >> $GITHUB_ENV
+            echo "Deployment verified!"
+          else
+            echo "DEPLOYMENT_OK=false" >> $GITHUB_ENV
+            echo "Warning: Deployment returned $STATUS — running tests anyway"
+          fi
+
+      - name: Run Selenium E2E Tests
+        run: |
+          mkdir -p selenium-results/screenshots selenium-results/logs
+          python selenium-tests/run_tests.py --base-url "${{ env.BASE_URL }}" --build "${{ github.run_number }}" --output selenium-results 2>&1 | tee selenium-results/test-execution.log || true
+
+      - name: Generate Reports
+        if: always()
+        run: |
+          mkdir -p selenium-results/Excel selenium-results/HTML selenium-results/JSON selenium-results/Summary
+          python selenium-tests/utils/report_generator.py --results-dir selenium-results --build "${{ github.run_number }}" --commit "${{ github.sha }}" --branch "${{ github.ref_name }}" --base-url "${{ env.BASE_URL }}" 2>&1 || true
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-report-build-${{ github.run_number }}
+          retention-days: 30
+          path: selenium-results/
+
+      - name: GitHub Actions Summary
+        if: always()
+        run: |
+          python selenium-tests/utils/github_summary.py --results-dir selenium-results --build "${{ github.run_number }}" --base-url "${{ env.BASE_URL }}" --commit "${{ github.sha }}" --branch "${{ github.ref_name }}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true

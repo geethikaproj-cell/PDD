@@ -1,0 +1,76 @@
+name: k6 Load QA
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: "30 2 * * *"
+
+jobs:
+  load-test:
+    name: "Baseline Load Test — 100 VU / 60s"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install k6
+        run: |
+          curl -fsSL https://dl.k6.io/key.gpg | gpg --dearmor | sudo tee /usr/share/keyrings/k6-archive-keyring.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update -qq
+          sudo apt-get install -y k6
+
+      - name: Run Baseline Load Test
+        run: |
+          mkdir -p load-test-results
+          k6 run --out json=load-test-results/k6-results.json --summary-export load-test-results/k6-summary.json load-tests/baseline.js 2>&1 | tee load-test-results/k6-output.txt || true
+
+      - name: Generate HTML Report
+        run: |
+          pip install -q jinja2
+          python load-tests/generate_report.py --input load-test-results/k6-summary.json --output load-test-results/load-test-report.html --build "${{ github.run_number }}" 2>&1 || true
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-load-report-build-${{ github.run_number }}
+          retention-days: 30
+          path: load-test-results/
+
+      - name: GitHub Actions Summary
+        if: always()
+        run: |
+          echo "## 🔥 k6 Load QA — Baseline Test Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Virtual Users | 100 |" >> $GITHUB_STEP_SUMMARY
+          echo "| Duration | 60 seconds |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | #${{ github.run_number }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Branch | ${{ github.ref_name }} |" >> $GITHUB_STEP_SUMMARY
+          if [ -f load-test-results/k6-summary.json ]; then
+            python3 -c "
+          import json
+          try:
+              d = json.load(open('load-test-results/k6-summary.json'))
+              m = d.get('metrics', {})
+              rps = m.get('http_reqs', {}).get('rate', 'N/A')
+              avg = m.get('http_req_duration', {}).get('avg', 'N/A')
+              p95 = m.get('http_req_duration', {}).get('p(95)', 'N/A')
+              mn  = m.get('http_req_duration', {}).get('min', 'N/A')
+              mx  = m.get('http_req_duration', {}).get('max', 'N/A')
+              fails = m.get('http_req_failed', {}).get('value', 'N/A')
+              print(f'| Requests/sec (RPS) | {rps:.1f} req/s |' if isinstance(rps, float) else f'| Requests/sec (RPS) | {rps} |')
+              print(f'| Avg Response Time | {avg:.0f} ms |' if isinstance(avg, float) else f'| Avg Response Time | {avg} |')
+              print(f'| P95 Response Time | {p95:.0f} ms |' if isinstance(p95, float) else f'| P95 Response Time | {p95} |')
+              print(f'| Min Response Time | {mn:.0f} ms |' if isinstance(mn, float) else f'| Min Response Time | {mn} |')
+              print(f'| Max Response Time | {mx:.0f} ms |' if isinstance(mx, float) else f'| Max Response Time | {mx} |')
+              print(f'| Failed Requests | {fails} |')
+          except Exception as e:
+              print(f'| Error | {e} |')
+          " >> $GITHUB_STEP_SUMMARY
+          fi

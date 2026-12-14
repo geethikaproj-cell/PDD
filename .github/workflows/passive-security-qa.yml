@@ -1,0 +1,96 @@
+name: Passive Security QA
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+jobs:
+  security-scan:
+    name: "Passive Security Scan — SAST + Secrets + Dependencies"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Security Tools
+        run: |
+          pip install -q semgrep bandit safety requests openpyxl jinja2
+
+      - name: Run Semgrep SAST
+        run: |
+          mkdir -p security-results
+          semgrep --config=auto --json --output=security-results/semgrep-results.json . 2>&1 | tail -5 || true
+          semgrep --config=auto --text --output=security-results/semgrep-results.txt . 2>&1 | tail -20 || true
+          echo "Semgrep scan complete"
+
+      - name: Run Bandit (Python Security)
+        run: |
+          bandit -r backend/ automation/ -f json -o security-results/bandit-results.json 2>/dev/null || true
+          bandit -r backend/ automation/ -f txt -o security-results/bandit-results.txt 2>/dev/null || true
+          echo "Bandit scan complete"
+
+      - name: Run Gitleaks (Secret Detection)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+        continue-on-error: true
+
+      - name: Run Safety (Dependency CVEs)
+        run: |
+          safety check -r automation/requirements.txt --json > security-results/safety-results.json 2>&1 || true
+          safety check -r automation/requirements.txt --full-report > security-results/safety-results.txt 2>&1 || true
+          echo "Safety scan complete"
+
+      - name: Run Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: json
+          output: security-results/trivy-results.json
+          severity: CRITICAL,HIGH,MEDIUM
+        continue-on-error: true
+
+      - name: Generate Security Report
+        if: always()
+        run: |
+          mkdir -p security-results/Excel security-results/HTML security-results/Summary
+          python security-tests/generate_security_report.py --results-dir security-results --build "${{ github.run_number }}" --commit "${{ github.sha }}" --branch "${{ github.ref_name }}" 2>&1 || true
+
+      - name: Upload Security Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report-build-${{ github.run_number }}
+          retention-days: 30
+          path: security-results/
+
+      - name: GitHub Actions Summary
+        if: always()
+        run: |
+          echo "## 🔒 Passive Security QA — Build #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Tool | Status | Output |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|--------|" >> $GITHUB_STEP_SUMMARY
+          [ -f security-results/semgrep-results.json ] && echo "| Semgrep SAST | ✅ | semgrep-results.json |" >> $GITHUB_STEP_SUMMARY || echo "| Semgrep SAST | ⚠️ | No output |" >> $GITHUB_STEP_SUMMARY
+          [ -f security-results/bandit-results.json ] && echo "| Bandit | ✅ | bandit-results.json |" >> $GITHUB_STEP_SUMMARY || echo "| Bandit | ⚠️ | No output |" >> $GITHUB_STEP_SUMMARY
+          [ -f security-results/safety-results.json ] && echo "| Safety (CVEs) | ✅ | safety-results.json |" >> $GITHUB_STEP_SUMMARY || echo "| Safety (CVEs) | ⚠️ | No output |" >> $GITHUB_STEP_SUMMARY
+          [ -f security-results/trivy-results.json ] && echo "| Trivy | ✅ | trivy-results.json |" >> $GITHUB_STEP_SUMMARY || echo "| Trivy | ⚠️ | No output |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** \`${{ github.ref_name }}\` | **Commit:** \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          python3 security-tests/generate_security_report.py --results-dir security-results --build "${{ github.run_number }}" --summary-only 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || true

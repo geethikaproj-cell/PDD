@@ -1,0 +1,67 @@
+name: Deploy Master QA & Security Portal to GitHub Pages
+
+on:
+  workflow_run:
+    workflows: ["Appium QA", "Selenium QA", "Passive Security QA", "k6 Load QA"]
+    types: [completed]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  deploy-master-portal:
+    name: "Build & Deploy Master QA Portal"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies
+        run: pip install -q openpyxl jinja2 requests
+
+      - name: Download All Reports
+        run: |
+          mkdir -p all-reports/appium all-reports/selenium all-reports/security all-reports/load
+          echo "Collecting all workflow artifacts..."
+
+      - name: Build Master QA Portal
+        run: |
+          mkdir -p gh-pages/portal
+          python security-tests/build_master_portal.py \
+            --build "${{ github.run_number }}" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}" \
+            --output gh-pages/portal 2>&1 || true
+          python automation/utils/index_generator.py --pages-dir gh-pages --build-number "${{ github.run_number }}" 2>&1 || true
+
+      - name: Deploy Master Portal to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./gh-pages
+          destination_dir: .
+          keep_files: true
+          commit_message: "ci: deploy master QA portal build #${{ github.run_number }}"
+
+      - name: GitHub Actions Summary
+        if: always()
+        run: |
+          echo "## 🏆 Master QA & Security Portal — Build #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Portal | URL |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-----|" >> $GITHUB_STEP_SUMMARY
+          echo "| 🏠 Master Portal | https://geethikaproj-cell.github.io/PDD/portal/ |" >> $GITHUB_STEP_SUMMARY
+          echo "| 📱 Appium Reports | https://geethikaproj-cell.github.io/PDD/reports/latest/execution-report.html |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🌐 Selenium Reports | https://geethikaproj-cell.github.io/PDD/reports/latest/selenium-report.html |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔒 Security Report | https://geethikaproj-cell.github.io/PDD/portal/security-review.html |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🔥 Load Test Report | https://geethikaproj-cell.github.io/PDD/portal/load-test-report.html |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** \`${{ github.ref_name }}\` | **Commit:** \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY

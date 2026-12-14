@@ -1,0 +1,67 @@
+name: Deploy Mobile Automation Reports to GitHub Pages
+
+on:
+  workflow_run:
+    workflows: ["Appium QA"]
+    types: [completed]
+  workflow_dispatch:
+  schedule:
+    - cron: "30 2 * * *"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  deploy-reports:
+    name: "Deploy Appium Reports → GitHub Pages"
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download Latest Appium Report
+        uses: dawidd6/action-download-artifact@v3
+        with:
+          workflow: appium-qa.yml
+          name_is_regexp: true
+          name: appium-report-build-.*
+          path: downloaded-reports
+        continue-on-error: true
+
+      - name: Install Dependencies
+        run: pip install -q openpyxl jinja2
+
+      - name: Build Pages Structure
+        run: |
+          mkdir -p gh-pages/reports/latest
+          mkdir -p gh-pages/reports/history/build-${{ github.run_number }}
+          if [ -d downloaded-reports ]; then
+            find downloaded-reports -name "*.html" -exec cp {} gh-pages/reports/latest/ \; 2>/dev/null || true
+            find downloaded-reports -name "*.md" -exec cp {} gh-pages/reports/latest/ \; 2>/dev/null || true
+            find downloaded-reports -name "*.json" -exec cp {} gh-pages/reports/latest/ \; 2>/dev/null || true
+            cp -r downloaded-reports gh-pages/reports/history/build-${{ github.run_number }}/ 2>/dev/null || true
+          fi
+          python automation/utils/index_generator.py --pages-dir gh-pages --build-number "${{ github.run_number }}" 2>&1 || true
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./gh-pages
+          destination_dir: .
+          keep_files: true
+          commit_message: "ci: deploy Appium reports build #${{ github.run_number }}"
+
+      - name: Summary
+        run: |
+          echo "## 📱 Mobile Automation Reports Deployed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Live Report:** https://geethikaproj-cell.github.io/PDD/reports/latest/execution-report.html" >> $GITHUB_STEP_SUMMARY
+          echo "**Dashboard:** https://geethikaproj-cell.github.io/PDD/reports/latest/dashboard.html" >> $GITHUB_STEP_SUMMARY
+          echo "**Build:** #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
